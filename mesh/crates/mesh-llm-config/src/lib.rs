@@ -1101,6 +1101,7 @@ gpu_id = "pci:0000:65:00.0"
             include_str!("managed_models.rs"),
             include_str!("openai_exchange.rs"),
             include_str!("model/request_tiers.rs"),
+            include_str!("model/network.rs"),
         ];
         let occurrences = [
             ("MeshConfig", 1usize),
@@ -1134,6 +1135,7 @@ gpu_id = "pci:0000:65:00.0"
             ("LoggingArtifactConfig", 1),
             ("LoggingWebhookConfig", 1),
             ("RequestTiersConfig", 1),
+            ("NetworkConfig", 1),
         ];
         let nested = [
             "RequestTiersConfig",
@@ -1168,6 +1170,7 @@ gpu_id = "pci:0000:65:00.0"
             "LoggingConfig",
             "LoggingArtifactConfig",
             "LoggingWebhookConfig",
+            "NetworkConfig",
         ];
         let ignored = [
             "extra",
@@ -1176,6 +1179,7 @@ gpu_id = "pci:0000:65:00.0"
             "source_directory", // runtime origin, skipped by config serialization
             "lifecycle_log_parser_override",
             "download_override",
+            "dns_fallback_override", // set from the environment, never saved
             "settings",
         ];
         // The `[[models]]` and `[[plugin]]` lists hold entries, not leaves; a
