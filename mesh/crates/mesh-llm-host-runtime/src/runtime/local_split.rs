@@ -20,8 +20,8 @@ use super::local::{
 };
 use super::local_package::{
     SplitParticipant, SplitParticipantExclusion, SplitParticipantSnapshot,
-    collect_split_participants, resolve_split_runtime_package, split_runtime_compact_meta,
-    split_runtime_kv_bytes_per_token,
+    collect_split_participants, collect_split_participants_excluding,
+    resolve_split_runtime_package, split_runtime_compact_meta, split_runtime_kv_bytes_per_token,
 };
 use super::split_participant_settle::{
     SplitParticipantWaitRequest, wait_for_split_membership, wait_for_split_participants,
