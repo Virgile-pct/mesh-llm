@@ -174,7 +174,19 @@ pub(super) struct SplitTopologyCoordinator {
     /// The coordinator then only watches for enough eligible peers to plan a
     /// split again, and asks the runtime loop to relaunch it.
     pub(super) fallen_back: bool,
+    /// Consecutive failed status round trips per remote stage node.
+    pub(super) stage_probe_failures: std::collections::HashMap<iroh::EndpointId, u32>,
+    /// Remote stage nodes that failed `STAGE_LIVENESS_FAILURES` round trips in
+    /// a row; replanning treats them as disconnected.
+    pub(super) unreachable_stage_nodes: Vec<iroh::EndpointId>,
 }
+
+/// How often the coordinator checks that each remote stage still answers a
+/// status request. Peer eviction alone takes over a minute after a stage
+/// process dies, and every request in between fails.
+const STAGE_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const STAGE_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const STAGE_LIVENESS_FAILURES: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SplitReplanDecision {
@@ -193,14 +205,10 @@ impl SplitTopologyCoordinator {
         let mut peer_rx = self.node.peer_change_rx.clone();
         let mut health_tick = stage_health_ticks(self.health_interval);
         health_tick.tick().await;
-        tracing::info!(
-            model_ref = self.model_ref,
-            topology_id = self.active.topology_id,
-            generation = self.active.generation,
-            stages = ?split_stage_plan_labels(&self.active.stages),
-            participants = ?split_participant_labels(&self.active.participants),
-            "split topology coordinator active"
-        );
+        let mut liveness_tick = tokio::time::interval(STAGE_LIVENESS_PROBE_INTERVAL);
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        liveness_tick.tick().await;
+        self.log_active();
 
         loop {
             tokio::select! {
@@ -210,11 +218,13 @@ impl SplitTopologyCoordinator {
                     }
                 }
                 _ = health_tick.tick() => {
-                    if !self.evaluate_replan("periodic_check").await {
+                    if !self.handle_health_tick().await {
                         break;
                     }
-                    if !self.fallen_back {
-                        self.evaluate_auto_balance().await;
+                }
+                _ = liveness_tick.tick(), if !self.fallen_back => {
+                    if !self.handle_liveness_tick().await {
+                        break;
                     }
                 }
             }
@@ -263,6 +273,77 @@ impl SplitTopologyCoordinator {
         )
     }
 
+    fn log_active(&self) {
+        tracing::info!(
+            model_ref = self.model_ref,
+            topology_id = self.active.topology_id,
+            generation = self.active.generation,
+            stages = ?split_stage_plan_labels(&self.active.stages),
+            participants = ?split_participant_labels(&self.active.participants),
+            "split topology coordinator active"
+        );
+    }
+
+    async fn handle_health_tick(&mut self) -> bool {
+        if !self.evaluate_replan("periodic_check").await {
+            return false;
+        }
+        if !self.fallen_back {
+            self.evaluate_auto_balance().await;
+        }
+        true
+    }
+
+    async fn handle_liveness_tick(&mut self) -> bool {
+        if !self.probe_stage_liveness().await {
+            return true;
+        }
+        self.evaluate_replan("stage_unreachable").await
+    }
+
+    /// Round-trips a status request to every remote stage. Returns true when a
+    /// stage newly crossed the failure threshold.
+    async fn probe_stage_liveness(&mut self) -> bool {
+        let local_id = self.node.id();
+        let mut newly_unreachable = false;
+        for stage in self.active.stages.clone() {
+            if stage.node_id == local_id || self.unreachable_stage_nodes.contains(&stage.node_id) {
+                continue;
+            }
+            let filter = skippy::StageStatusFilter {
+                topology_id: Some(self.active.topology_id.clone()),
+                run_id: Some(self.active.run_id.clone()),
+                stage_id: Some(stage.stage_id.clone()),
+            };
+            let probe = self
+                .node
+                .send_stage_control(stage.node_id, skippy::StageControlRequest::Status(filter));
+            let answered = matches!(
+                tokio::time::timeout(STAGE_LIVENESS_PROBE_TIMEOUT, probe).await,
+                Ok(Ok(_))
+            );
+            if answered {
+                self.stage_probe_failures.remove(&stage.node_id);
+                continue;
+            }
+            let failures = self.stage_probe_failures.entry(stage.node_id).or_insert(0);
+            *failures += 1;
+            if *failures >= STAGE_LIVENESS_FAILURES {
+                tracing::warn!(
+                    model_ref = self.model_ref,
+                    topology_id = self.active.topology_id,
+                    stage_id = stage.stage_id,
+                    node = %stage.node_id.fmt_short(),
+                    failures = *failures,
+                    "split stage stopped answering status requests; treating it as lost"
+                );
+                self.unreachable_stage_nodes.push(stage.node_id);
+                newly_unreachable = true;
+            }
+        }
+        newly_unreachable
+    }
+
     async fn evaluate_replan(&mut self, reason: &'static str) -> bool {
         if self.fallen_back {
             return self.evaluate_return_to_split(reason).await;
@@ -290,7 +371,8 @@ impl SplitTopologyCoordinator {
             self.local_source_required,
         )
         .await;
-        let connected_node_ids = split_connected_node_ids(&self.node).await;
+        let mut connected_node_ids = split_connected_node_ids(&self.node).await;
+        connected_node_ids.retain(|id| !self.unreachable_stage_nodes.contains(id));
         self.node
             .refresh_stage_runtime_statuses(Duration::from_secs(2))
             .await;
@@ -711,6 +793,8 @@ impl SplitTopologyCoordinator {
             // brings the split back once enough peers return.
             _ => {
                 self.fallen_back = true;
+                self.unreachable_stage_nodes.clear();
+                self.stage_probe_failures.clear();
                 true
             }
         }

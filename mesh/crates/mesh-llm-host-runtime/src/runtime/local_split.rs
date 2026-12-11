@@ -357,6 +357,8 @@ pub(super) async fn start_runtime_split_model(
         stage_loss_first_seen: None,
         previously_unavailable_stage_nodes: Vec::new(),
         fallen_back: false,
+        stage_probe_failures: std::collections::HashMap::new(),
+        unreachable_stage_nodes: Vec::new(),
         auto_balance: (spec.placement.closed_loop && !topology_locked).then(|| {
             auto_balance::AutoBalanceController::new(
                 auto_balance::AutoBalanceControllerConfig::from_env(),
