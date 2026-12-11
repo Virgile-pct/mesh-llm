@@ -1421,14 +1421,18 @@ pub(super) async fn split_coordinator_superseded(
         package,
         generation,
     ));
-    let response = node
-        .send_local_stage_control(skippy::StageControlRequest::Claim(claim))
-        .await;
+    // The local stage can be busy waiting on a dead downstream stage; an
+    // unanswered claim is a transient failure, not a takeover.
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        node.send_local_stage_control(skippy::StageControlRequest::Claim(claim)),
+    )
+    .await;
     match response {
-        Ok(skippy::StageControlResponse::ClaimAccepted(ack)) => {
+        Ok(Ok(skippy::StageControlResponse::ClaimAccepted(ack))) => {
             superseded_claim_reason(&node.id().to_string(), &ack)
         }
-        Ok(_) | Err(_) => None,
+        Ok(Ok(_) | Err(_)) | Err(_) => None,
     }
 }
 
