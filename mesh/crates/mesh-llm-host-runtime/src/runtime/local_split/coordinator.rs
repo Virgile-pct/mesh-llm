@@ -352,9 +352,16 @@ impl SplitTopologyCoordinator {
     }
 
     async fn evaluate_split_replan(&mut self, reason: &'static str) -> bool {
+        let replan_started = std::time::Instant::now();
         if let Some(should_continue) = self.withdraw_if_superseded(reason).await {
             return should_continue;
         }
+        tracing::info!(
+            reason,
+            step = "claim",
+            elapsed_ms = replan_started.elapsed().as_millis() as u64,
+            "replan timing"
+        );
         let local_capacity_override = split_replan_local_capacity_override(
             self.capacity_budget_bytes,
             self.pinned_gpu
@@ -371,11 +378,29 @@ impl SplitTopologyCoordinator {
             self.local_source_required,
         )
         .await;
+        tracing::info!(
+            reason,
+            step = "participants",
+            elapsed_ms = replan_started.elapsed().as_millis() as u64,
+            "replan timing"
+        );
         let mut connected_node_ids = split_connected_node_ids(&self.node).await;
+        tracing::info!(
+            reason,
+            step = "connected",
+            elapsed_ms = replan_started.elapsed().as_millis() as u64,
+            "replan timing"
+        );
         connected_node_ids.retain(|id| !self.unreachable_stage_nodes.contains(id));
         self.node
             .refresh_stage_runtime_statuses(Duration::from_secs(2))
             .await;
+        tracing::info!(
+            reason,
+            step = "statuses",
+            elapsed_ms = replan_started.elapsed().as_millis() as u64,
+            "replan timing"
+        );
         let runtime_statuses = self.node.stage_runtime_statuses().await;
         let missing_stage_nodes =
             split_missing_active_stage_nodes(&self.active, &connected_node_ids);
@@ -408,6 +433,12 @@ impl SplitTopologyCoordinator {
         let (candidate, loss_candidate) = self
             .split_candidate_on_stage_loss(reason, candidate, stage_loss)
             .await;
+        tracing::info!(
+            reason,
+            step = "loss_candidate",
+            elapsed_ms = replan_started.elapsed().as_millis() as u64,
+            "replan timing"
+        );
         if let Some(should_continue) = self
             .handle_loss_recovery(
                 reason,
