@@ -12,10 +12,11 @@ use super::{
     SplitCoordinatorAck, SplitCoordinatorEvent, SplitCoordinatorLocalFallbackEvent,
     SplitCoordinatorReplaceEvent, SplitCoordinatorReturnEvent, SplitCoordinatorWithdrawEvent,
     SplitGenerationLoadSpec, SplitParticipant, SplitParticipantExclusion,
-    SplitTopologyResourceInputs, collect_split_participants, load_split_runtime_generation,
-    model_fits_runtime_capacity, now_unix_nanos, plan_runtime_slice_topology_with_resources,
-    split_coordinator_lease_until_unix_ms, split_participant_exclusion_labels,
-    split_participant_labels, split_participants_for_stages, split_stage_plan_labels,
+    SplitTopologyResourceInputs, collect_split_participants, collect_split_participants_excluding,
+    load_split_runtime_generation, model_fits_runtime_capacity, now_unix_nanos,
+    plan_runtime_slice_topology_with_resources, split_coordinator_lease_until_unix_ms,
+    split_participant_exclusion_labels, split_participant_labels, split_participants_for_stages,
+    split_stage_plan_labels,
 };
 use crate::inference::{election, skippy};
 use crate::mesh;
@@ -368,7 +369,7 @@ impl SplitTopologyCoordinator {
                 .as_ref()
                 .map(|gpu| gpu.allocatable_vram_bytes()),
         );
-        let snapshot = collect_split_participants(
+        let snapshot = collect_split_participants_excluding(
             &self.node,
             &self.model_name,
             &self.model_ref,
@@ -376,6 +377,7 @@ impl SplitTopologyCoordinator {
             &self.package,
             local_capacity_override,
             self.local_source_required,
+            &self.unreachable_stage_nodes,
         )
         .await;
         tracing::info!(
