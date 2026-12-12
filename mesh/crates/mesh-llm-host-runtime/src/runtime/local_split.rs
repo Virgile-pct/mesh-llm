@@ -50,7 +50,7 @@ const SPLIT_COORDINATOR_LEASE_SECS: u64 = 4 * 60 * 60;
 use activation_codec::SplitActivationCodec;
 use coordinator::{
     SplitTopologyCoordinator, SplitTopologyGeneration, spawn_split_topology_coordinator,
-    stop_split_generation,
+    stop_split_generation, stop_split_generation_except,
 };
 use recovery::split_stages_meet_minimum;
 
@@ -157,8 +157,10 @@ pub(super) async fn stop_split_generation_cleanup(
     node: &mesh::Node,
     cleanup: SplitGenerationCleanup,
     shutdown_generation: u64,
+    unreachable: &[iroh::EndpointId],
 ) {
-    stop_split_generation(node, &cleanup.generation, shutdown_generation).await;
+    stop_split_generation_except(node, &cleanup.generation, shutdown_generation, unreachable)
+        .await;
 }
 
 pub(super) fn startup_runtime_plan(

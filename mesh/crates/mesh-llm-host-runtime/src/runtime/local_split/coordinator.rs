@@ -786,8 +786,16 @@ impl SplitTopologyCoordinator {
     async fn publish_local_fallback(
         &mut self,
         reason: &'static str,
-        unavailable_stage_nodes: Vec<iroh::EndpointId>,
+        mut unavailable_stage_nodes: Vec<iroh::EndpointId>,
     ) -> bool {
+        // Stages the liveness probe declared lost count as missing rather than
+        // unavailable; the runtime loop must know them too so it skips their
+        // stop request instead of waiting out the control timeout.
+        for node_id in &self.unreachable_stage_nodes {
+            if !unavailable_stage_nodes.contains(node_id) {
+                unavailable_stage_nodes.push(*node_id);
+            }
+        }
         match self
             .request_local_fallback(reason, unavailable_stage_nodes)
             .await
@@ -1572,6 +1580,19 @@ pub(super) async fn stop_split_generation(
     generation: &SplitTopologyGeneration,
     shutdown_generation: u64,
 ) {
+    stop_split_generation_except(node, generation, shutdown_generation, &[]).await;
+}
+
+/// Stops every stage of `generation`, skipping the stop request (but not the
+/// bridge teardown) for stages on `unreachable` nodes: a dead peer cannot ack
+/// it, and waiting out the stage control timeout would hold a local fallback
+/// for that long.
+pub(super) async fn stop_split_generation_except(
+    node: &mesh::Node,
+    generation: &SplitTopologyGeneration,
+    shutdown_generation: u64,
+    unreachable: &[iroh::EndpointId],
+) {
     if let Some(stage0) = generation.stages.first()
         && stage0.node_id == node.id()
     {
@@ -1596,13 +1617,19 @@ pub(super) async fn stop_split_generation(
             coordinator_term: generation.coordinator_term,
         };
         let result = if stage.node_id == node.id() {
-            node.send_local_stage_control(skippy::StageControlRequest::Stop(stop))
-                .await
+            Some(
+                node.send_local_stage_control(skippy::StageControlRequest::Stop(stop))
+                    .await,
+            )
+        } else if unreachable.contains(&stage.node_id) {
+            None
         } else {
-            node.send_stage_control(stage.node_id, skippy::StageControlRequest::Stop(stop))
-                .await
+            Some(
+                node.send_stage_control(stage.node_id, skippy::StageControlRequest::Stop(stop))
+                    .await,
+            )
         };
-        if let Err(err) = result {
+        if let Some(Err(err)) = result {
             tracing::warn!(
                 topology_id = %generation.topology_id,
                 run_id = %generation.run_id,
