@@ -237,11 +237,32 @@ impl LocalRuntimeModelHandle {
     /// requests after `grace`. Used when a split stage is lost: the stream
     /// still open on this node cannot finish before Skippy's stage reply
     /// timeout, and the local fallback should not wait for it.
-    pub(super) async fn shutdown_within(self, grace: std::time::Duration) {
+    pub(super) async fn shutdown_within(
+        self,
+        grace: std::time::Duration,
+        linger: std::time::Duration,
+    ) {
         match self.inner {
             LocalRuntimeBackendHandle::Skippy { model, http, .. } => {
-                let _ = http.shutdown_within(grace).await;
-                model.shutdown();
+                if !http.shutdown_within(grace).await.unwrap_or(false) {
+                    model.shutdown();
+                    return;
+                }
+                // A request left open still runs on this runtime; stopping it
+                // under that request delays the error its caller is owed.
+                // Stop it once the request lets go, or after `linger`.
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    while model.backend_in_use() && started.elapsed() < linger {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    tracing::info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        still_in_use = model.backend_in_use(),
+                        "stopping a lost split stage's runtime after its open requests"
+                    );
+                    model.shutdown();
+                });
             }
             LocalRuntimeBackendHandle::Dedicated { .. } => self.shutdown().await,
         }

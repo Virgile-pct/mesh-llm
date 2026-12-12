@@ -100,16 +100,36 @@ async fn graceful_shutdown_waits_for_a_stalled_stream() {
 }
 
 #[tokio::test]
+async fn bounded_shutdown_of_an_idle_server_is_not_an_abort() {
+    let port = free_port();
+    let server = skippy_serving::start_openai_backend(
+        ([127, 0, 0, 1], port).into(),
+        Arc::new(StalledStream),
+    );
+    let handle = SkippyHttpHandle {
+        port,
+        server,
+        native_backend: None,
+    };
+    let aborted = handle
+        .shutdown_within(Duration::from_secs(5))
+        .await
+        .expect("the bounded shutdown succeeded");
+    assert!(!aborted, "an idle server stopped within the grace period");
+}
+
+#[tokio::test]
 async fn bounded_shutdown_does_not_wait_for_a_stalled_stream() {
     let (handle, _open_stream) = server_with_stalled_stream().await;
     let started = Instant::now();
-    tokio::time::timeout(
+    let aborted = tokio::time::timeout(
         Duration::from_secs(5),
         handle.shutdown_within(Duration::from_millis(200)),
     )
     .await
     .expect("the bounded shutdown returned")
     .expect("the bounded shutdown succeeded");
+    assert!(aborted, "the open stream should have forced an abort");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the bounded shutdown took {:?}",

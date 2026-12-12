@@ -325,17 +325,18 @@ impl SkippyHttpHandle {
     /// stage reply timeout. Past `grace` the server task is aborted; a
     /// request still in flight keeps its own connection task and ends on
     /// its own, but the caller of this function is no longer held by it.
-    pub(crate) async fn shutdown_within(mut self, grace: std::time::Duration) -> Result<()> {
+    /// Returns `Ok(true)` when the server was aborted with requests still open.
+    pub(crate) async fn shutdown_within(mut self, grace: std::time::Duration) -> Result<bool> {
         self.server.request_shutdown();
         match tokio::time::timeout(grace, self.server.join()).await {
-            Ok(result) => result,
+            Ok(result) => result.map(|()| false),
             Err(_) => {
                 tracing::info!(
                     grace_ms = grace.as_millis() as u64,
                     "Skippy HTTP server still had open requests after the grace period; aborting it"
                 );
                 self.server.abort();
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -344,6 +345,12 @@ impl SkippyHttpHandle {
 impl SkippyModelHandle {
     pub(crate) fn backend(&self) -> Arc<dyn InferenceBackend> {
         self.backend.clone()
+    }
+
+    /// Whether anything besides this handle still holds the backend, such as
+    /// a request whose connection outlived its HTTP server.
+    pub(crate) fn backend_in_use(&self) -> bool {
+        Arc::strong_count(&self.backend) > 1
     }
 
     pub(crate) fn openai_guardrails(&self) -> Option<InferenceGuardrailsStatus> {
