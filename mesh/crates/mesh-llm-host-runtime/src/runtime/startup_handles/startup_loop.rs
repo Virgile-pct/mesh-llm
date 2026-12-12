@@ -211,10 +211,12 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     let unavailable_stage_nodes =
         startup_split_unavailable_stage_nodes(&event.unavailable_stage_nodes);
     let old_loaded_name = state.loaded_name.clone();
+    tracing::warn!("FALLBACK_TIMING enter");
     let withdrew_topology = ctx
         .node
         .withdraw_stage_topology(&event.topology_id, &event.run_id)
         .await;
+    tracing::warn!("FALLBACK_TIMING withdrawn");
     let Some(old_handle) = state.handle.take() else {
         let _ = event.ack.send(SplitCoordinatorAck::Accepted);
         return StartupLoopControl::Break;
@@ -224,6 +226,7 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     remove_runtime_local_target(ctx.target_tx, &old_loaded_name, old_port);
     remove_dashboard_context_usage(ctx.dashboard_context_usage, &old_loaded_name, &old_handle)
         .await;
+    tracing::warn!("FALLBACK_TIMING dashboard_removed");
     let draining = if event.unavailable_stage_nodes.is_empty() {
         old_handle.shutdown().await;
         None
@@ -239,6 +242,7 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     };
     ctx.survey_telemetry
         .record_unload(&state.survey_loaded_model);
+    tracing::warn!("FALLBACK_TIMING old_runtime_handled");
     if let Some(cleanup) = state.split_cleanup.take() {
         // The peers that triggered the fallback cannot ack a stop; skipping
         // them keeps the local model from waiting out the control timeout.
@@ -268,6 +272,7 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     }
 
     let launch_started = Instant::now();
+    tracing::warn!("FALLBACK_TIMING cleanup_dispatched");
     let reservation = match reserve_runtime_capacity_for_model(
         ctx.runtime_capacity_ledger,
         ctx.instance_id,

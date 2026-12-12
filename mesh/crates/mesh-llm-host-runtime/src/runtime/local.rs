@@ -816,6 +816,7 @@ pub(super) async fn start_runtime_local_model(
         tokio::task::spawn_blocking(move || mesh::file_fingerprint(&model_path_for_digest))
             .await
             .unwrap_or(None);
+    tracing::warn!("FALLBACK_TIMING fingerprint_done");
     let model_path_for_digest = spec.model_path.to_path_buf();
     let weights_digest_handle = tokio::spawn(async move {
         tokio::task::spawn_blocking(move || mesh::weights_digest_for_file(&model_path_for_digest))
@@ -834,6 +835,7 @@ pub(super) async fn start_runtime_local_model(
         .or_else(|| spec.pinned_gpu.map(|gpu| gpu.allocatable_vram_bytes()))
         .unwrap_or_else(|| spec.node.vram_bytes());
     let http_port = alloc_local_port().await?;
+    tracing::warn!("FALLBACK_TIMING port_allocated");
     let http_bind_addr = ([127, 0, 0, 1], http_port).into();
     let hook_policy = Some(crate::plugin::exchange_policy::compose_node_hooks(
         spec.node.clone(),
@@ -959,6 +961,7 @@ pub(super) async fn start_local_openai_model(
     tokio::sync::oneshot::Receiver<()>,
 )> {
     crate::system::native_runtime_requirement::ensure_native_runtime_available()?;
+    tracing::warn!("FALLBACK_TIMING native_runtime_ok");
     let model_name = runtime_model_name.to_string();
     let package_ref = spec.model_path.to_string_lossy().to_string();
     let package = if skippy::is_layer_package_ref(&package_ref) {
