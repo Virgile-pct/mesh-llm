@@ -1399,6 +1399,7 @@ async fn start_local_package_v2_model(
     LocalRuntimeModelHandle,
     tokio::sync::oneshot::Receiver<()>,
 )> {
+    tracing::warn!("FALLBACK_TIMING package_v2_enter");
     let (admitted_model_parts, package_projector_path) = if package.source_files.is_empty() {
         let package_ref = package.package_ref.clone();
         tokio::task::spawn_blocking(move || {
@@ -1428,6 +1429,7 @@ async fn start_local_package_v2_model(
             None,
         )
     };
+    tracing::warn!("FALLBACK_TIMING package_parts_resolved");
     let context_length = plan.context_length;
     emit_memory_plan_resolved(
         &model_name,
