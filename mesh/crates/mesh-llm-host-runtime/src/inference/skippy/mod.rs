@@ -315,6 +315,28 @@ impl SkippyHttpHandle {
     pub(crate) async fn shutdown(self) -> Result<()> {
         self.server.shutdown().await
     }
+
+    /// Stop serving, but wait at most `grace` for open requests to finish.
+    ///
+    /// A graceful shutdown waits for every open connection, including a
+    /// stream whose downstream stage is gone and that only ends at Skippy's
+    /// stage reply timeout. Past `grace` the server task is aborted; a
+    /// request still in flight keeps its own connection task and ends on
+    /// its own, but the caller of this function is no longer held by it.
+    pub(crate) async fn shutdown_within(mut self, grace: std::time::Duration) -> Result<()> {
+        self.server.request_shutdown();
+        match tokio::time::timeout(grace, self.server.join()).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::info!(
+                    grace_ms = grace.as_millis() as u64,
+                    "Skippy HTTP server still had open requests after the grace period; aborting it"
+                );
+                self.server.abort();
+                Ok(())
+            }
+        }
+    }
 }
 
 impl SkippyModelHandle {

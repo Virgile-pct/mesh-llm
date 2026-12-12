@@ -2,6 +2,10 @@ use super::*;
 use crate::runtime::RuntimeEvent;
 use crate::runtime::model_lifecycle::LoadOperation;
 
+/// How long a local fallback after a lost split stage waits for requests
+/// still open on the old stage before it stops waiting for them.
+const SPLIT_STAGE_LOSS_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(in crate::runtime) struct StartupLoopContext<'a> {
     pub(super) node: &'a mesh::Node,
     pub(super) config: &'a plugin::MeshConfig,
@@ -216,7 +220,15 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     remove_runtime_local_target(ctx.target_tx, &old_loaded_name, old_port);
     remove_dashboard_context_usage(ctx.dashboard_context_usage, &old_loaded_name, &old_handle)
         .await;
-    old_handle.shutdown().await;
+    if event.unavailable_stage_nodes.is_empty() {
+        old_handle.shutdown().await;
+    } else {
+        // A request streaming through the lost stage only ends at Skippy's
+        // stage reply timeout (30 s); serving locally should not wait for it.
+        old_handle
+            .shutdown_within(SPLIT_STAGE_LOSS_SHUTDOWN_GRACE)
+            .await;
+    }
     ctx.survey_telemetry
         .record_unload(&state.survey_loaded_model);
     if let Some(cleanup) = state.split_cleanup.take() {

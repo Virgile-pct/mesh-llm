@@ -233,6 +233,20 @@ impl LocalRuntimeModelHandle {
         }
     }
 
+    /// Like [`Self::shutdown`], but a Skippy stage stops waiting for its open
+    /// requests after `grace`. Used when a split stage is lost: the stream
+    /// still open on this node cannot finish before Skippy's stage reply
+    /// timeout, and the local fallback should not wait for it.
+    pub(super) async fn shutdown_within(self, grace: std::time::Duration) {
+        match self.inner {
+            LocalRuntimeBackendHandle::Skippy { model, http, .. } => {
+                let _ = http.shutdown_within(grace).await;
+                model.shutdown();
+            }
+            LocalRuntimeBackendHandle::Dedicated { .. } => self.shutdown().await,
+        }
+    }
+
     pub(super) async fn shutdown(self) {
         match self.inner {
             LocalRuntimeBackendHandle::Skippy { model, http, .. } => {
