@@ -976,6 +976,7 @@ pub(super) async fn start_local_openai_model(
     } else {
         None
     };
+    tracing::warn!("FALLBACK_TIMING package_identified");
     let total_model_bytes = package
         .as_ref()
         .map(|package| package.source_model_bytes)
@@ -1014,6 +1015,7 @@ pub(super) async fn start_local_openai_model(
     // this node.  Fractional scaling only applies in the split path
     // (start_runtime_split_model).
     let local_model_bytes = total_model_bytes;
+    tracing::warn!("FALLBACK_TIMING speech_checked");
     let local_layer_fraction: Option<f64> = None;
 
     let required_bytes = runtime_model_required_bytes(local_model_bytes);
@@ -1093,6 +1095,7 @@ pub(super) async fn start_local_openai_model(
         spec.flash_attention_override,
     ));
 
+    tracing::warn!("FALLBACK_TIMING meta_scanned");
     let plan_input = RuntimeResourcePlanInput {
         ctx_size_override: spec.ctx_size_override,
         parallel_override: spec.parallel_override,
@@ -1121,8 +1124,10 @@ pub(super) async fn start_local_openai_model(
         .is_none()
         .then(|| planned_default_dflash_draft(&spec, &model_name, compact_meta.as_ref()))
         .flatten();
+    tracing::warn!("FALLBACK_TIMING dflash_planned");
     let (plan, default_dflash_planned) =
         plan_with_default_dflash_draft(plan_input, default_dflash_draft);
+    tracing::warn!("FALLBACK_TIMING planned");
     // A plan holding a draft keeps it: only a plan without one is redone.
     let plan = if default_dflash_planned {
         plan
