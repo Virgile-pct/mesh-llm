@@ -224,8 +224,9 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     remove_runtime_local_target(ctx.target_tx, &old_loaded_name, old_port);
     remove_dashboard_context_usage(ctx.dashboard_context_usage, &old_loaded_name, &old_handle)
         .await;
-    if event.unavailable_stage_nodes.is_empty() {
+    let draining = if event.unavailable_stage_nodes.is_empty() {
         old_handle.shutdown().await;
+        None
     } else {
         // A request streaming through the lost stage only ends at Skippy's
         // stage reply timeout (30 s); serving locally should not wait for it.
@@ -234,20 +235,36 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
                 SPLIT_STAGE_LOSS_SHUTDOWN_GRACE,
                 SPLIT_STAGE_LOSS_RUNTIME_LINGER,
             )
-            .await;
-    }
+            .await
+    };
     ctx.survey_telemetry
         .record_unload(&state.survey_loaded_model);
     if let Some(cleanup) = state.split_cleanup.take() {
         // The peers that triggered the fallback cannot ack a stop; skipping
         // them keeps the local model from waiting out the control timeout.
-        stop_split_generation_cleanup(
-            ctx.node,
-            cleanup,
-            event.generation.saturating_add(1),
-            &event.unavailable_stage_nodes,
-        )
-        .await;
+        let shutdown_generation = event.generation.saturating_add(1);
+        let unreachable = event.unavailable_stage_nodes.clone();
+        match draining {
+            None => {
+                stop_split_generation_cleanup(ctx.node, cleanup, shutdown_generation, &unreachable)
+                    .await;
+            }
+            // The open request still talks to the old stage's transport;
+            // tearing it down under that request delays its error.
+            Some(draining) => {
+                let node = ctx.node.clone();
+                tokio::spawn(async move {
+                    let _ = draining.await;
+                    stop_split_generation_cleanup(
+                        &node,
+                        cleanup,
+                        shutdown_generation,
+                        &unreachable,
+                    )
+                    .await;
+                });
+            }
+        }
     }
 
     let launch_started = Instant::now();
