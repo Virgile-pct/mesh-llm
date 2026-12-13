@@ -310,7 +310,11 @@ impl SplitTopologyCoordinator {
         }
         tokio::time::sleep(SPLIT_PARTICIPANT_STABLE_FOR).await;
         drain_split_peer_changes(peer_rx);
-        self.evaluate_replan("membership_changed").await
+        let t0 = std::time::Instant::now();
+        tracing::warn!("S13TIME membership_changed replan start");
+        let r = self.evaluate_replan("membership_changed").await;
+        tracing::warn!(ms = t0.elapsed().as_millis() as u64, "S13TIME membership_changed replan done");
+        r
     }
 
     /// Withdraw the active generation when a newer coordinator has claimed
@@ -350,17 +354,25 @@ impl SplitTopologyCoordinator {
     }
 
     async fn handle_health_tick(&mut self) -> bool {
+        let t0 = std::time::Instant::now();
+        tracing::warn!("S13TIME periodic_check start");
         if !self.evaluate_replan("periodic_check").await {
             return false;
         }
+        tracing::warn!(ms = t0.elapsed().as_millis() as u64, "S13TIME periodic_check replan done");
         if !self.fallen_back {
+            let t1 = std::time::Instant::now();
             self.evaluate_auto_balance().await;
+            tracing::warn!(ms = t1.elapsed().as_millis() as u64, "S13TIME auto_balance done");
         }
         true
     }
 
     async fn handle_liveness_tick(&mut self) -> bool {
-        if !self.probe_stage_liveness().await {
+        let t0 = std::time::Instant::now();
+        let lost = self.probe_stage_liveness().await;
+        tracing::warn!(ms = t0.elapsed().as_millis() as u64, lost, "S13TIME liveness probe done");
+        if !lost {
             return true;
         }
         self.evaluate_replan("stage_unreachable").await
@@ -420,9 +432,13 @@ impl SplitTopologyCoordinator {
     }
 
     async fn evaluate_split_replan(&mut self, reason: &'static str) -> bool {
-        if let Some(should_continue) = self.withdraw_if_superseded(reason).await {
+        let tw = std::time::Instant::now();
+        let superseded = self.withdraw_if_superseded(reason).await;
+        tracing::warn!(reason, ms = tw.elapsed().as_millis() as u64, "S13TIME withdraw_if_superseded");
+        if let Some(should_continue) = superseded {
             return should_continue;
         }
+        let tc = std::time::Instant::now();
         let local_capacity_override = split_replan_local_capacity_override(
             self.capacity_budget_bytes,
             self.pinned_gpu
@@ -440,8 +456,10 @@ impl SplitTopologyCoordinator {
             self.stage_liveness.lost(),
         )
         .await;
+        tracing::warn!(reason, ms = tc.elapsed().as_millis() as u64, "S13TIME collect_participants");
         let mut connected_node_ids = split_connected_node_ids(&self.node).await;
         connected_node_ids.retain(|id| !self.stage_liveness.is_lost(id));
+        let tr = std::time::Instant::now();
         // A stage the liveness probe declared lost cannot answer: refreshing
         // it would hold this replan, and the fallback, for the full timeout.
         self.node
@@ -450,6 +468,7 @@ impl SplitTopologyCoordinator {
                 self.stage_liveness.lost(),
             )
             .await;
+        tracing::warn!(reason, ms = tr.elapsed().as_millis() as u64, "S13TIME refresh_statuses");
         let runtime_statuses = self.node.stage_runtime_statuses().await;
         let missing_stage_nodes =
             split_missing_active_stage_nodes(&self.active, &connected_node_ids);

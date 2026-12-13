@@ -842,9 +842,11 @@ pub(super) async fn split_peer_package_signal(
         expected_source_model_sha256: Some(package.source_model_sha256.clone()),
         local_source_required,
     };
+    let ti = std::time::Instant::now();
     let result = node
         .send_stage_control(peer_id, skippy::StageControlRequest::Inventory(request))
         .await;
+    tracing::warn!(peer = %peer_id.fmt_short(), ms = ti.elapsed().as_millis() as u64, ok = result.is_ok(), "S13TIME inventory");
     let Ok(response) = result else {
         return Err(SplitParticipantExclusionReason::StageControlUnreachable);
     };
