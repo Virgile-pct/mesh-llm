@@ -821,3 +821,48 @@ async fn routing_telemetry_sink_receives_request_pressure_and_attempt_events() {
         )]
     );
 }
+
+/// #3225: two connected peers both lose the link and redial each other at
+/// the same moment. Each side caches a connection for the other, and once
+/// the replaced ones are drained, neither may be left holding a closed one.
+/// Runs a few rounds because the outcome depends on timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_redials_leave_each_side_an_open_connection() -> Result<()> {
+    let a = make_test_node(super::NodeRole::Worker).await?;
+    let b = make_test_node(super::NodeRole::Worker).await?;
+    a.set_mesh_id("simultaneous-redial-test".to_string()).await;
+    b.set_mesh_id("simultaneous-redial-test".to_string()).await;
+    a.start_accepting();
+    b.start_accepting();
+    b.join(&a.invite_token().await).await?;
+    wait_for_peer(&b, a.id()).await;
+    wait_for_peer(&a, b.id()).await;
+
+    let mut broken = Vec::new();
+    for round in 0..4 {
+        // Both sides stop trusting the link at once.
+        a.state.lock().await.connections.remove(&b.id());
+        b.state.lock().await.connections.remove(&a.id());
+        let (from_a, from_b) = tokio::join!(
+            a.connect_to_peer(b.endpoint_addr_for_advertisement()),
+            b.connect_to_peer(a.endpoint_addr_for_advertisement()),
+        );
+        from_a?;
+        from_b?;
+        // Past the 5 s grace a replaced connection gets before it is closed.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        for (side, node, remote) in [("a", &a, b.id()), ("b", &b, a.id())] {
+            let cached = node.state.lock().await.connections.get(&remote).cloned();
+            match cached {
+                None => broken.push(format!("round {round}: {side} holds no connection")),
+                Some(conn) => {
+                    if let Some(reason) = conn.close_reason() {
+                        broken.push(format!("round {round}: {side} holds a closed one ({reason})"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+    Ok(())
+}
