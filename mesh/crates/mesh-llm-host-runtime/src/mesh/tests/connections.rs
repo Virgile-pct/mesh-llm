@@ -822,10 +822,10 @@ async fn routing_telemetry_sink_receives_request_pressure_and_attempt_events() {
     );
 }
 
-/// #3225: two connected peers both lose the link and redial each other at
-/// the same moment. Each side caches a connection for the other, and once
-/// the replaced ones are drained, neither may be left holding a closed one.
-/// Runs a few rounds because the outcome depends on timing.
+/// #3225: two connected peers recover the link to each other at the same
+/// moment. Each side caches a connection for the other, and once the
+/// replaced ones are drained, neither may be left holding a closed one.
+/// Runs several rounds because the outcome depends on timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_redials_leave_each_side_an_open_connection() -> Result<()> {
     let a = make_test_node(super::NodeRole::Worker).await?;
@@ -839,16 +839,32 @@ async fn simultaneous_redials_leave_each_side_an_open_connection() -> Result<()>
     wait_for_peer(&a, b.id()).await;
 
     let mut broken = Vec::new();
-    for round in 0..4 {
-        // Both sides stop trusting the link at once.
-        a.state.lock().await.connections.remove(&b.id());
-        b.state.lock().await.connections.remove(&a.id());
-        let (from_a, from_b) = tokio::join!(
-            a.connect_to_peer(b.endpoint_addr_for_advertisement()),
-            b.connect_to_peer(a.endpoint_addr_for_advertisement()),
+    for round in 0..8 {
+        // Both sides recover the link at once: each dials a fresh connection
+        // and completes it through the recovery path, while the other's
+        // dial arrives as an incoming connection.
+        let (recover_a, recover_b) = tokio::join!(
+            async {
+                let conn = crate::protocol::connect_mesh(
+                    &a.endpoint,
+                    b.endpoint_addr_for_advertisement(),
+                )
+                .await?;
+                a.complete_recovered_connection(b.id(), conn).await;
+                anyhow::Ok(())
+            },
+            async {
+                let conn = crate::protocol::connect_mesh(
+                    &b.endpoint,
+                    a.endpoint_addr_for_advertisement(),
+                )
+                .await?;
+                b.complete_recovered_connection(a.id(), conn).await;
+                anyhow::Ok(())
+            },
         );
-        from_a?;
-        from_b?;
+        recover_a?;
+        recover_b?;
         // Past the 5 s grace a replaced connection gets before it is closed.
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         for (side, node, remote) in [("a", &a, b.id()), ("b", &b, a.id())] {
