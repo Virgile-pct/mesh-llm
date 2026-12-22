@@ -22,8 +22,8 @@ use super::local::{
 };
 use super::local_package::{
     SplitParticipant, SplitParticipantExclusion, SplitParticipantSnapshot,
-    collect_split_participants, resolve_split_runtime_package, split_runtime_compact_meta,
-    split_runtime_kv_bytes_per_token,
+    collect_split_participants, collect_split_participants_excluding,
+    resolve_split_runtime_package, split_runtime_compact_meta, split_runtime_kv_bytes_per_token,
 };
 use super::split_participant_settle::{
     SplitParticipantWaitRequest, wait_for_split_membership, wait_for_split_participants,
@@ -52,7 +52,7 @@ const SPLIT_COORDINATOR_LEASE_SECS: u64 = 4 * 60 * 60;
 use activation_codec::SplitActivationCodec;
 use coordinator::{
     SplitTopologyCoordinator, SplitTopologyGeneration, spawn_split_topology_coordinator,
-    stop_split_generation,
+    stop_split_generation, stop_split_generation_except,
 };
 pub(super) use drain::{DrainAnswer, answer_drain};
 use recovery::split_stages_meet_minimum;
@@ -130,6 +130,12 @@ pub(super) struct SplitCoordinatorLocalFallbackEvent {
     pub(super) topology_id: String,
     pub(super) run_id: String,
     pub(super) unavailable_stage_nodes: Vec<iroh::EndpointId>,
+    /// The unavailable nodes whose control path is gone: disconnected, or
+    /// declared lost by the liveness probe. A stop to them may never be
+    /// acked, so the fallback sends it in the background without waiting;
+    /// a stage that answered with a failed state is still reachable and is
+    /// stopped as before.
+    pub(super) unreachable_stage_nodes: Vec<iroh::EndpointId>,
     pub(super) ack: tokio::sync::oneshot::Sender<SplitCoordinatorAck>,
 }
 
@@ -167,8 +173,9 @@ pub(super) async fn stop_split_generation_cleanup(
     node: &mesh::Node,
     cleanup: SplitGenerationCleanup,
     shutdown_generation: u64,
+    unreachable: &[iroh::EndpointId],
 ) {
-    stop_split_generation(node, &cleanup.generation, shutdown_generation).await;
+    stop_split_generation_except(node, &cleanup.generation, shutdown_generation, unreachable).await;
 }
 
 pub(super) fn startup_runtime_plan(
@@ -369,6 +376,8 @@ pub(super) async fn start_runtime_split_model(
         previously_unavailable_stage_nodes: Vec::new(),
         fallen_back: false,
         return_retry: return_retry::ReturnRetryGate::default(),
+        stage_liveness: coordinator::StageLiveness::default(),
+        retired_cleanups: coordinator::RetiredCleanups::default(),
         auto_balance: (spec.placement.closed_loop && !topology_locked).then(|| {
             auto_balance::AutoBalanceController::new(
                 auto_balance::AutoBalanceControllerConfig::from_env(),

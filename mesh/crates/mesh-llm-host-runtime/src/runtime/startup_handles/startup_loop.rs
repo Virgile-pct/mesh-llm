@@ -234,7 +234,16 @@ pub(in crate::runtime) async fn startup_handle_local_fallback_event(
     ctx.survey_telemetry
         .record_unload(&state.survey_loaded_model);
     if let Some(cleanup) = state.split_cleanup.take() {
-        stop_split_generation_cleanup(ctx.node, cleanup, event.generation.saturating_add(1)).await;
+        // Peers whose control path is gone cannot ack a stop; sending theirs
+        // in the background keeps the local model from waiting out the
+        // control timeout.
+        stop_split_generation_cleanup(
+            ctx.node,
+            cleanup,
+            event.generation.saturating_add(1),
+            &event.unreachable_stage_nodes,
+        )
+        .await;
     }
 
     let launch_started = Instant::now();
@@ -592,7 +601,7 @@ pub(in crate::runtime) async fn startup_shutdown_local_model_loop(
     handle.shutdown().await;
     drop(state.capacity_reservation.take());
     if let Some(cleanup) = state.split_cleanup.take() {
-        stop_split_generation_cleanup(ctx.node, cleanup, u64::MAX).await;
+        stop_split_generation_cleanup(ctx.node, cleanup, u64::MAX, &[]).await;
     }
     remove_dashboard_process(ctx.dashboard_processes, ctx.instance_id).await;
     if let Some(cs) = ctx.console_state {

@@ -28,6 +28,7 @@ mod content_attestation;
 mod coordinator_takeover;
 mod failed_replacement;
 mod peer_model_downloads;
+mod stage_liveness;
 
 fn lifecycle_config() -> plugin::MeshConfig {
     toml::from_str(
