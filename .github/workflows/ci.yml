@@ -5,7 +5,7 @@ on:
     # `edited` so that changing Skippy-Ref in the description starts a run.
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, check/train-2212]
   workflow_dispatch:
     inputs:
       skippy_ref:
