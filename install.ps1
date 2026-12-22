@@ -510,6 +510,32 @@ function Remove-InstallStagingPath {
     }
 }
 
+# Move an entry whole, or leave it where it was. When something holds a file of
+# a directory, Move-Item goes on file by file and stops half way, with the
+# directory split between the two places.
+function Move-InstallEntry {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    $isNew = -not (Test-Path $Destination)
+    try {
+        Move-Item -Path $Source -Destination $Destination -Force
+    } catch {
+        if ($isNew -and (Test-Path $Destination -PathType Container)) {
+            $root = (Get-Item $Destination -Force).FullName
+            foreach ($file in @(Get-ChildItem $root -Recurse -File -Force)) {
+                $back = Join-Path $Source $file.FullName.Substring($root.Length + 1)
+                New-Item -ItemType Directory -Path (Split-Path $back -Parent) -Force | Out-Null
+                Move-Item -LiteralPath $file.FullName -Destination $back -Force
+            }
+            Remove-Item $root -Recurse -Force
+        }
+        throw
+    }
+}
+
 function Move-IfExists {
     param(
         [string]$Source,
@@ -517,30 +543,123 @@ function Move-IfExists {
     )
 
     if (Test-Path $Source) {
-        Move-Item -Path $Source -Destination $Destination -Force
+        Move-InstallEntry -Source $Source -Destination $Destination
         return $true
     }
     return $false
 }
 
+# Swap one entry for its backup. What was in its place is set aside, and comes
+# back if the backup cannot be moved. Without a backup, it is only set aside.
+function Switch-InstallEntry {
+    param(
+        [string]$Backup,
+        [string]$Destination,
+        [string]$Aside
+    )
+
+    $hasCurrent = Test-Path $Destination
+    if ($hasCurrent) {
+        Remove-InstallStagingPath -Path $Aside
+        Move-InstallEntry -Source $Destination -Destination $Aside
+    }
+    if (-not (Test-Path $Backup)) {
+        return
+    }
+    try {
+        Move-InstallEntry -Source $Backup -Destination $Destination
+    } catch {
+        if ($hasCurrent) {
+            Move-InstallEntry -Source $Aside -Destination $Destination
+        }
+        throw
+    }
+}
+
+# Undo a failed install. Only what this run replaced is touched: an entry with a
+# backup gets it back, and an entry that is new goes away.
+#
+# A version only works whole: the executable, its runtime and the manifest that
+# ties them. If something holds a part and the previous version cannot go back
+# whole, the new one goes in whole instead, and the next install replaces it.
 function Restore-InstallBackup {
+    param(
+        [object]$Paths,
+        [string[]]$Installed
+    )
+
+    $names = @("Runtime", "MeshBinary", "ProductManifest", "HostImports")
+    $done = @()
+    try {
+        foreach ($name in $names) {
+            $destination = $Paths."${name}Destination"
+            $backup = $Paths."${name}Backup"
+            if ((Test-Path $backup) -or $Installed -contains $destination) {
+                Switch-InstallEntry -Backup $backup -Destination $destination -Aside $Paths."${name}Staging"
+                $done += $name
+            }
+        }
+        return
+    } catch {
+        Write-Warning "Could not put the previous version back, so the new one stays until the next install. $($_.Exception.Message)"
+    }
+    try {
+        foreach ($name in $names) {
+            $staging = $Paths."${name}Staging"
+            if ((Test-Path $staging) -or $done -contains $name) {
+                Switch-InstallEntry -Backup $staging -Destination $Paths."${name}Destination" -Aside $Paths."${name}Backup"
+            }
+        }
+    } catch {
+        Write-Warning "Could not keep the new version whole either. $($_.Exception.Message)"
+        # Without its manifest, the next install sees the cut and repairs it.
+        if (Test-Path $Paths.ProductManifestBackup) {
+            Remove-InstallStagingPath -Path $Paths.ProductManifestDestination
+        }
+    }
+}
+
+# What is left here is not used by any version, so it must not fail the install.
+function Clear-InstallStaging {
     param([object]$Paths)
 
-    Remove-InstallStagingPath -Path $Paths.MeshBinaryDestination
-    Remove-InstallStagingPath -Path $Paths.RuntimeDestination
-    Remove-InstallStagingPath -Path $Paths.ProductManifestDestination
-    Remove-InstallStagingPath -Path $Paths.HostImportsDestination
-    if (Test-Path $Paths.MeshBinaryBackup) {
-        Move-Item -Path $Paths.MeshBinaryBackup -Destination $Paths.MeshBinaryDestination -Force
+    foreach ($name in @("MeshBinary", "Runtime", "ProductManifest", "HostImports")) {
+        $path = $Paths."${name}Staging"
+        try {
+            Remove-InstallStagingPath -Path $path
+        } catch {
+            Write-Warning "Could not remove $path; the next install will. $($_.Exception.Message)"
+        }
     }
-    if (Test-Path $Paths.RuntimeBackup) {
-        Move-Item -Path $Paths.RuntimeBackup -Destination $Paths.RuntimeDestination -Force
+}
+
+# An install that was cut short can leave the only copy of an entry in its
+# backup. Put the previous version back, whole, before anything else can fail.
+# Every version has an executable, a runtime and a manifest, so one of them that
+# is only in its backup shows the cut. host-imports.json is optional: without
+# it, nothing tells a cut from a version that has none.
+function Restore-InterruptedInstall {
+    param([object]$Paths)
+
+    $entries = @("MeshBinary", "Runtime", "ProductManifest")
+    $cutShort = @($entries | Where-Object {
+        (Test-Path $Paths."${_}Backup") -and -not (Test-Path $Paths."${_}Destination")
+    })
+    if (-not $cutShort) {
+        return
     }
-    if (Test-Path $Paths.ProductManifestBackup) {
-        Move-Item -Path $Paths.ProductManifestBackup -Destination $Paths.ProductManifestDestination -Force
-    }
-    if (Test-Path $Paths.HostImportsBackup) {
-        Move-Item -Path $Paths.HostImportsBackup -Destination $Paths.HostImportsDestination -Force
+    # What is missing goes back last: until everything else is done, it keeps the
+    # cut visible to the next install if this one stops here.
+    $others = @("HostImports") + @($entries | Where-Object { $cutShort -notcontains $_ })
+    try {
+        foreach ($name in $others + $cutShort) {
+            if (Test-Path $Paths."${name}Backup") {
+                Switch-InstallEntry -Backup $Paths."${name}Backup" -Destination $Paths."${name}Destination" -Aside $Paths."${name}Staging"
+            }
+        }
+        Clear-InstallStaging -Paths $Paths
+    } catch {
+        throw "An earlier install was cut short, and the previous version could not be put back in $InstallDir. If MeshLLM is running, stop it and try again. $($_.Exception.Message)"
     }
 }
 
@@ -579,28 +698,6 @@ function Stage-IncomingBundle {
 function Install-MeshBinary {
     param([string]$BundleDir)
 
-    $bundle = Assert-ProductBundle -BundleDir $BundleDir
-
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    if ($bundle.IsLegacy) {
-        $incoming = Join-Path $InstallDir "mesh-llm.exe.incoming"
-        $destination = Join-Path $InstallDir "mesh-llm.exe"
-        $backup = Join-Path $InstallDir "mesh-llm.exe.backup"
-        Remove-InstallStagingPath -Path $incoming
-        Copy-Item -Path $bundle.HostSource -Destination $incoming -Force
-        try {
-            [void](Move-IfExists -Source $destination -Destination $backup)
-            Move-Item -Path $incoming -Destination $destination -Force
-            Remove-InstallStagingPath -Path $backup
-        } catch {
-            Remove-InstallStagingPath -Path $destination
-            [void](Move-IfExists -Source $backup -Destination $destination)
-            throw
-        } finally {
-            Remove-InstallStagingPath -Path $incoming
-        }
-        return
-    }
     $paths = [PSCustomObject]@{
         MeshBinaryDestination = Join-Path $InstallDir "mesh-llm.exe"
         RuntimeDestination = Join-Path $InstallDir "native-runtimes"
@@ -615,44 +712,85 @@ function Install-MeshBinary {
         ProductManifestBackup = Join-Path $InstallDir "product-manifest.json.backup"
         HostImportsBackup = Join-Path $InstallDir "host-imports.json.backup"
     }
+    Restore-InterruptedInstall -Paths $paths
 
-    Remove-InstallStagingPath -Path $paths.MeshBinaryStaging
-    Remove-InstallStagingPath -Path $paths.RuntimeStaging
-    Remove-InstallStagingPath -Path $paths.ProductManifestStaging
-    Remove-InstallStagingPath -Path $paths.HostImportsStaging
-    Remove-InstallBackups -Paths $paths
+    $bundle = Assert-ProductBundle -BundleDir $BundleDir
+
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    if ($bundle.IsLegacy) {
+        $incoming = Join-Path $InstallDir "mesh-llm.exe.incoming"
+        $destination = Join-Path $InstallDir "mesh-llm.exe"
+        $backup = Join-Path $InstallDir "mesh-llm.exe.backup"
+        Remove-InstallStagingPath -Path $incoming
+        try {
+            Copy-Item -Path $bundle.HostSource -Destination $incoming -Force
+            [void](Move-IfExists -Source $destination -Destination $backup)
+            Move-InstallEntry -Source $incoming -Destination $destination
+        } catch {
+            if (-not (Test-Path $destination)) {
+                [void](Move-IfExists -Source $backup -Destination $destination)
+            }
+            throw
+        } finally {
+            Remove-InstallStagingPath -Path $incoming
+        }
+        try {
+            Remove-InstallStagingPath -Path $backup
+        } catch {
+            Write-Warning "Could not remove the previous version in $backup. $($_.Exception.Message)"
+        }
+        return
+    }
+    # The process of the previous version holds its backup until it stops.
+    try {
+        Remove-InstallStagingPath -Path $paths.MeshBinaryStaging
+        Remove-InstallStagingPath -Path $paths.RuntimeStaging
+        Remove-InstallStagingPath -Path $paths.ProductManifestStaging
+        Remove-InstallStagingPath -Path $paths.HostImportsStaging
+        Remove-InstallBackups -Paths $paths
+    } catch {
+        throw "Could not install to $InstallDir. If MeshLLM is running, stop it and try again. $($_.Exception.Message)"
+    }
 
     Stage-IncomingBundle -Bundle $bundle -Paths $paths
 
     $hostImportsDestination = $paths.HostImportsDestination
+    $installed = @()
     try {
         [void](Move-IfExists -Source $paths.MeshBinaryDestination -Destination $paths.MeshBinaryBackup)
         [void](Move-IfExists -Source $paths.RuntimeDestination -Destination $paths.RuntimeBackup)
         [void](Move-IfExists -Source $paths.ProductManifestDestination -Destination $paths.ProductManifestBackup)
         [void](Move-IfExists -Source $paths.HostImportsDestination -Destination $paths.HostImportsBackup)
 
-        Move-Item -Path $paths.MeshBinaryStaging -Destination $paths.MeshBinaryDestination -Force
-        Move-Item -Path $paths.RuntimeStaging -Destination $paths.RuntimeDestination -Force
+        Move-InstallEntry -Source $paths.MeshBinaryStaging -Destination $paths.MeshBinaryDestination
+        $installed += $paths.MeshBinaryDestination
+        Move-InstallEntry -Source $paths.RuntimeStaging -Destination $paths.RuntimeDestination
+        $installed += $paths.RuntimeDestination
         if ((Test-Truthy $env:MESH_LLM_INSTALL_TEST_ALLOW_NONWINDOWS) -and (Test-Truthy $env:MESH_LLM_INSTALL_TEST_FAIL_AFTER_RUNTIME_REPLACE)) {
             throw "test requested failure after runtime replacement"
         }
-        Move-Item -Path $paths.ProductManifestStaging -Destination $paths.ProductManifestDestination -Force
+        Move-InstallEntry -Source $paths.ProductManifestStaging -Destination $paths.ProductManifestDestination
+        $installed += $paths.ProductManifestDestination
         if (Test-Path $paths.HostImportsStaging) {
-            Move-Item -Path $paths.HostImportsStaging -Destination $paths.HostImportsDestination -Force
+            Move-InstallEntry -Source $paths.HostImportsStaging -Destination $paths.HostImportsDestination
+            $installed += $paths.HostImportsDestination
         } else {
             if (Test-Path $paths.HostImportsDestination) {
                 Remove-Item $hostImportsDestination -Force
             }
         }
+    } catch {
+        Restore-InstallBackup -Paths $paths -Installed $installed
+        throw "Could not install to $InstallDir. If MeshLLM is running, stop it and try again. $($_.Exception.Message)"
+    } finally {
+        Clear-InstallStaging -Paths $paths
+    }
+    # The new version is in place: a backup that cannot be removed, because a
+    # scanner or the old process holds it, must not undo the install.
+    try {
         Remove-InstallBackups -Paths $paths
     } catch {
-        Restore-InstallBackup -Paths $paths
-        throw
-    } finally {
-        Remove-InstallStagingPath -Path $paths.MeshBinaryStaging
-        Remove-InstallStagingPath -Path $paths.RuntimeStaging
-        Remove-InstallStagingPath -Path $paths.ProductManifestStaging
-        Remove-InstallStagingPath -Path $paths.HostImportsStaging
+        Write-Warning "Could not remove the previous version; the next install will. If MeshLLM is running, restart it to use the new version. $($_.Exception.Message)"
     }
     Remove-StaleBinaries
 }
