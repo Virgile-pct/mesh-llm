@@ -13,10 +13,11 @@ use super::{
     SplitCoordinatorAck, SplitCoordinatorEvent, SplitCoordinatorLocalFallbackEvent,
     SplitCoordinatorReplaceEvent, SplitCoordinatorWithdrawEvent, SplitGenerationLoadSpec,
     SplitParticipant, SplitParticipantExclusion, SplitTopologyResourceInputs,
-    collect_split_participants, load_split_runtime_generation, model_fits_runtime_capacity,
-    now_unix_nanos, plan_runtime_slice_topology_with_resources,
-    split_coordinator_lease_until_unix_ms, split_participant_exclusion_labels,
-    split_participant_labels, split_participants_for_stages, split_stage_plan_labels,
+    canonical_split_coordinator, collect_split_participants, load_split_runtime_generation,
+    model_fits_runtime_capacity, now_unix_nanos,
+    plan_runtime_slice_topology_with_resources_and_stage0, split_coordinator_lease_until_unix_ms,
+    split_participant_exclusion_labels, split_participant_labels, split_participants_for_stages,
+    split_stage_plan_labels,
 };
 use crate::inference::{election, skippy};
 use crate::mesh;
@@ -402,6 +403,20 @@ impl SplitTopologyCoordinator {
             );
             return None;
         }
+        if let Some(elected) = split_replan_yields_to(
+            &planned_participants,
+            self.node.id(),
+            self.node.vram_bytes(),
+            !unavailable_stage_nodes.is_empty(),
+        ) {
+            tracing::info!(
+                model_ref = self.model_ref,
+                reason,
+                elected = %elected.fmt_short(),
+                "split topology replan skipped; another node is now elected coordinator"
+            );
+            return None;
+        }
         self.try_build_local_replan_candidate(reason, &planned_participants, snapshot)
     }
 
@@ -771,13 +786,13 @@ impl SplitTopologyCoordinator {
             pairwise_rtt: Some(pairwise_rtt.clone()),
             ..self.topology_resources.clone()
         };
-        let planned = plan_runtime_slice_topology_with_resources(
+        let planned = plan_split_replan_topology(
             &topology_id,
             &self.model_ref,
             &self.package,
             planned_participants,
-            &[],
             resources,
+            self.node.id(),
         )?;
         let stages = planned.stages.clone();
         let participants = split_participants_for_stages(planned_participants, &stages);
@@ -981,6 +996,56 @@ pub(super) fn split_replan_local_capacity_override(
     capacity_budget_bytes
         .filter(|bytes| *bytes > 0)
         .or(pinned_gpu_capacity_bytes)
+}
+
+/// The other node `participants` now elect as coordinator, by the startup
+/// election's rule: its takeover should not compete with a plan from this one.
+/// After a stage loss this node plans anyway, because an elected node may never
+/// take over (having the model on disk is enough to be a participant).
+///
+/// The local entry carries this node's capacity for placement, which is only
+/// the pinned GPU's when one is set: electing on it could pick another node
+/// although nobody joined or left, so the local entry counts the memory this
+/// node advertises.
+pub(super) fn split_replan_yields_to(
+    participants: &[SplitParticipant],
+    local_node_id: iroh::EndpointId,
+    local_advertised_vram_bytes: u64,
+    stage_loss: bool,
+) -> Option<iroh::EndpointId> {
+    if stage_loss {
+        return None;
+    }
+    let mut members = participants.to_vec();
+    for member in &mut members {
+        if member.node_id == local_node_id {
+            member.vram_bytes = local_advertised_vram_bytes;
+        }
+    }
+    canonical_split_coordinator(&members).filter(|elected| *elected != local_node_id)
+}
+
+/// Plan the next topology of a running split. As for the first plan, the
+/// `coordinator` owns stage 0. Without that, measured RTTs start the ring at
+/// the smallest node id, and the coordinator drops a plan that starts on
+/// another node.
+pub(super) fn plan_split_replan_topology(
+    topology_id: &str,
+    model_ref: &str,
+    package: &skippy::SkippyPackageIdentity,
+    participants: &[SplitParticipant],
+    resources: SplitTopologyResourceInputs,
+    coordinator: iroh::EndpointId,
+) -> Result<super::PlannedRuntimeSliceTopology> {
+    plan_runtime_slice_topology_with_resources_and_stage0(
+        topology_id,
+        model_ref,
+        package,
+        participants,
+        &[],
+        resources,
+        Some(coordinator),
+    )
 }
 
 fn split_candidate_stage0_is_local(
