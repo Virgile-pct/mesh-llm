@@ -260,22 +260,14 @@ where
         survey_telemetry,
     } = launch_failure;
 
-    if announce_capacity_fallback {
-        let required_bytes = runtime_model_required_bytes(model_bytes);
-        let offload_hint =
-            host_ram_offload_hint(required_bytes, local_capacity, host_ram_offload_gain_bytes);
-        let _ = emit_event(OutputEvent::Info {
-            message: format!(
-                "Model {model_name} exceeds local runtime capacity; attempting split runtime{offload_hint}"
-            ),
-            context: Some(format!(
-                "model={model_name} local_capacity_gb={:.1} required_capacity_gb={:.1} model_size_gb={:.1}",
-                local_capacity as f64 / 1e9,
-                required_bytes as f64 / 1e9,
-                model_bytes as f64 / 1e9
-            )),
-        });
-    }
+    let fallback = CapacityFallback {
+        announced: announce_capacity_fallback,
+        model_name,
+        required_bytes: runtime_model_required_bytes(model_bytes),
+        local_capacity_bytes: local_capacity,
+        host_ram_offload_gain_bytes,
+    };
+    announce_split_capacity_fallback(&fallback, model_bytes);
 
     let mut peer_rx = node.peer_change_rx.clone();
     // Dropped on every return below, which clears a raised stall warning.
@@ -358,13 +350,6 @@ where
             }
             Err(err) => {
                 drop(startup_load_guard);
-                let fallback = CapacityFallback {
-                    announced: announce_capacity_fallback,
-                    model_name,
-                    required_bytes: runtime_model_required_bytes(model_bytes),
-                    local_capacity_bytes: local_capacity,
-                    host_ram_offload_gain_bytes,
-                };
                 match split_start_retry_decision(node, err, &fallback).await {
                     SplitStartRetry::Wait(err_msg) => {
                         standby_stall.lose_coordinator();
@@ -463,6 +448,37 @@ async fn return_standby_gives_up(
 ) -> bool {
     return_to_split_standby_expired(restore_local_on_failure, since, Instant::now())
         && standby_gives_up(stage_assigned_by(node, model_ref, Some(coordinator)).await)
+}
+
+/// Say once that the model does not fit locally and starts as a split, when
+/// that is why the split start runs.
+fn announce_split_capacity_fallback(fallback: &CapacityFallback<'_>, model_bytes: u64) {
+    if !fallback.announced {
+        return;
+    }
+    let CapacityFallback {
+        model_name,
+        required_bytes,
+        local_capacity_bytes,
+        host_ram_offload_gain_bytes,
+        ..
+    } = *fallback;
+    let offload_hint = host_ram_offload_hint(
+        required_bytes,
+        local_capacity_bytes,
+        host_ram_offload_gain_bytes,
+    );
+    let _ = emit_event(OutputEvent::Info {
+        message: format!(
+            "Model {model_name} exceeds local runtime capacity; attempting split runtime{offload_hint}"
+        ),
+        context: Some(format!(
+            "model={model_name} local_capacity_gb={:.1} required_capacity_gb={:.1} model_size_gb={:.1}",
+            local_capacity_bytes as f64 / 1e9,
+            required_bytes as f64 / 1e9,
+            model_bytes as f64 / 1e9
+        )),
+    });
 }
 
 async fn announce_split_standby(
