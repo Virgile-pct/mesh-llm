@@ -24,7 +24,7 @@ prompt_cache            = "auto"        # Prompt-cache policy
 flash_attention         = "auto"        # Flash-attention policy
 
 [defaults.hardware]
-# device      = "CUDA0"                  # Device ID (needs gpu.assignment = "pinned")
+# device      = "pci:0000:65:00.0"       # Stable GPU ID from `mesh-llm gpus` (needs gpu.assignment = "pinned")
 gpu_layers    = "auto"                   # Layers to offload (or an integer)
 mmap          = "auto"                   # Memory-map model loading
 mlock         = false                    # Lock model pages in RAM
